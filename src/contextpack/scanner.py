@@ -11,7 +11,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 from typing import BinaryIO
 
 GENERATED = frozenset(
@@ -67,7 +67,13 @@ SENSITIVE = frozenset(
     }
 )
 KEY_SUFFIXES = (".key", ".p12", ".pem", ".pfx", ".ppk")
+TEMP_PREFIX = ".contextpack-"
 BINARY_CONTROLS = re.compile(rb"[\x00-\x08\x0e-\x1f\x7f]")
+NOT_REPOSITORY = re.compile(
+    rb"fatal: not a git repository (?:\(or any of the parent directories\): \.git|"
+    rb"\(or any parent up to mount point [^\r\n]+\)\r?\n"
+    rb"Stopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.)"
+)
 
 
 class ScanError(Exception):
@@ -126,7 +132,7 @@ class ScanOptions:
 
 
 def filesystem_paths(
-    options: ScanOptions, opaque: Callable[[Path, bytes], bool] | None = None
+    options: ScanOptions, scratch: Path, opaque: Callable[[Path, bytes], bool] | None = None
 ) -> Iterator[tuple[bytes, str]]:
     root = options.root
     stack = [(root, os.scandir(root))]
@@ -147,8 +153,11 @@ def filesystem_paths(
 
             path = Path(entry.path)
             relative = path.relative_to(root).as_posix()
-            if options.is_output(relative) or (
-                opaque is not None and relative.casefold() == ".git"
+            if (
+                path == scratch
+                or entry.name.casefold().startswith(TEMP_PREFIX)
+                or options.is_output(relative)
+                or (opaque is not None and relative.casefold() == ".git")
             ):
                 continue
             encoded = os.fsencode(relative)
@@ -187,7 +196,10 @@ def git_command(root: Path) -> tuple[list[str], dict[str, str]] | None:
         return None
 
     marker = False
+    device = root.stat().st_dev
     for directory in (root, *root.parents):
+        if directory.stat().st_dev != device:
+            break
         try:
             info = (directory / ".git").lstat()
         except FileNotFoundError:
@@ -221,8 +233,7 @@ def git_command(root: Path) -> tuple[list[str], dict[str, str]] | None:
         capture_output=True,
         check=False,
     )
-    missing = b"fatal: not a git repository (or any of the parent directories): .git"
-    if discovery.returncode == 128 and discovery.stderr.strip() == missing:
+    if discovery.returncode == 128 and NOT_REPOSITORY.fullmatch(discovery.stderr.strip()):
         # Broken metadata can otherwise look like an ordinary non-Git directory.
         if marker:
             raise git_error("discovery", discovery.stderr)
@@ -347,11 +358,69 @@ def inspect(options: ScanOptions, relative: str) -> Candidate:
         return Candidate(relative, reason="inaccessible")
 
 
+def tracked_name(index: sqlite3.Connection, options: ScanOptions, raw: bytes) -> bytes:
+    """Correct casing component by component before applying file and directory filters."""
+    parts = raw.split(b"/")
+    parent = options.root
+    for offset, part in enumerate(parts):
+        name = os.fsdecode(part)
+        try:
+            info = (parent / name).lstat()
+            key = b"/".join(parts[:offset])
+            entry = index.execute(
+                "SELECT 1 FROM spellings WHERE parent = ? AND name = ?", (key, part)
+            ).fetchone()
+            if entry is None:
+                loaded = index.execute(
+                    "SELECT 1 FROM spellings WHERE parent = ? AND name = X''", (key,)
+                ).fetchone()
+                if loaded is None:
+                    with os.scandir(parent) as siblings:
+                        index.executemany(
+                            "INSERT INTO spellings VALUES (?, ?)",
+                            ((key, os.fsencode(sibling.name)) for sibling in siblings),
+                        )
+                    index.execute("INSERT INTO spellings VALUES (?, X'')", (key,))
+                for (spelling,) in index.execute(
+                    "SELECT name FROM spellings WHERE parent = ? AND name <> X''", (key,)
+                ):
+                    actual = os.fsdecode(spelling)
+                    if spelling == part or (
+                        actual.casefold() == name.casefold()
+                        and info.st_ino
+                        and os.path.samestat(info, (parent / actual).lstat())
+                    ):
+                        name = actual
+                        parts[offset] = spelling
+                        break
+        except OSError:
+            break
+        if (
+            name.casefold().startswith(TEMP_PREFIX)
+            or options.blocked(name, os.fsdecode(b"/".join(parts[: offset + 1])))
+            or is_link(info)
+            or not stat.S_ISDIR(info.st_mode)
+        ):
+            break
+        parent /= name
+    return b"/".join(parts)
+
+
 def index_git_paths(
-    index: sqlite3.Connection, options: ScanOptions, command: list[str], env: dict[str, str]
+    index: sqlite3.Connection,
+    options: ScanOptions,
+    scratch: Path,
+    command: list[str],
+    env: dict[str, str],
 ) -> None:
+    index.execute(
+        "CREATE TABLE spellings (parent BLOB, name BLOB, PRIMARY KEY (parent, name)) WITHOUT ROWID"
+    )
     with closing(git_records(options.root, command, env)) as tracked:
-        index.executemany("INSERT OR IGNORE INTO paths VALUES (?, '', 1)", tracked)
+        index.executemany(
+            "INSERT OR IGNORE INTO paths VALUES (?, '', 1)",
+            ((tracked_name(index, options, name),) for (name,) in tracked),
+        )
 
     def opaque(path: Path, name: bytes) -> bool:
         tracked = index.execute("SELECT tracked FROM paths WHERE name = ?", (name,)).fetchone()
@@ -365,10 +434,10 @@ def index_git_paths(
 
     # Git for Windows can descend into directory junctions when finding untracked
     # files. Walk the tree ourselves and let Git apply its ignore rules to safe paths.
-    with closing(filesystem_paths(options, opaque)) as paths:
+    with closing(filesystem_paths(options, scratch, opaque)) as paths:
         index.executemany("INSERT OR IGNORE INTO paths VALUES (?, ?, 0)", paths)
     with TemporaryFile() as inputs:
-        for (name,) in index.execute("SELECT name FROM paths WHERE tracked = 0 AND reason = ''"):
+        for (name,) in index.execute("SELECT name FROM paths WHERE tracked = 0"):
             inputs.write(b"./" + name + b"\0")  # Even a leading colon is a literal filename.
         if inputs.tell():
             inputs.seek(0)
@@ -379,18 +448,24 @@ def index_git_paths(
 def scan(options: ScanOptions, *, no_git: bool) -> Iterator[Candidate]:
     git = None if no_git else git_command(options.root)
     # A temporary B-tree sorts and deduplicates without an in-memory list of all paths.
-    with closing(sqlite3.connect("")) as index:
+    with (
+        TemporaryDirectory(prefix=TEMP_PREFIX) as directory,
+        closing(sqlite3.connect(Path(directory) / "index.sqlite3")) as index,
+    ):
+        scratch = Path(directory).resolve(strict=True)
         index.execute(
             "CREATE TABLE paths (name BLOB PRIMARY KEY, reason TEXT, tracked INTEGER) "
             "WITHOUT ROWID"
         )
         if git:
-            index_git_paths(index, options, *git)
+            index_git_paths(index, options, scratch, *git)
         else:
-            with closing(filesystem_paths(options)) as paths:
+            with closing(filesystem_paths(options, scratch)) as paths:
                 index.executemany("INSERT OR IGNORE INTO paths VALUES (?, ?, 0)", paths)
         for name, reason in index.execute("SELECT name, reason FROM paths ORDER BY name"):
             path = os.fsdecode(name)
-            if options.is_output(path):
+            if options.is_output(path) or any(
+                part.casefold().startswith(TEMP_PREFIX) for part in path.split("/")
+            ):
                 continue
             yield Candidate(path, reason=reason) if reason else inspect(options, path)

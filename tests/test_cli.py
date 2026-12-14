@@ -1,13 +1,16 @@
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from contextpack.cli import main
+from contextpack.scanner import ScanError, ScanOptions, git_command, scan
 
 
 def put(root: Path, path: str, content: str | bytes = "example\n") -> Path:
@@ -374,6 +377,11 @@ def test_windows_junction(tmp_path: Path, git) -> None:
         assert obj["exclusions"] == {"filesystem_link": 1}
         git(root, "init", "-q")
         assert json.loads(success(root, "--format", "json")) == obj
+        put(root, ".gitignore", "junction/\n")
+        ignored = success(root, "--format", "json")
+        assert paths(json.loads(ignored)) == [".gitignore", "safe.txt"]
+        assert json.loads(ignored)["excluded_examples"] == []
+        assert json.loads(ignored)["exclusions"] == {}
         assert run(root, "junction", "--no-git").returncode == 2
     finally:
         junction.rmdir()
@@ -432,3 +440,149 @@ def test_broken_stdout_pipe(tmp_path: Path, arg: str) -> None:
 
 def test_version(tmp_path: Path) -> None:
     assert success(tmp_path, "--version") == "contextpack 0.1.0\n".replace("\n", os.linesep)
+
+
+@pytest.mark.parametrize("before,after", [("Private.txt", "private.txt"), ("Folder", "folder")])
+def test_case_only_rename(tmp_path: Path, git, before: str, after: str) -> None:
+    git(tmp_path, "init", "-q")
+    suffix = "/one.txt" if before == "Folder" else ""
+    put(tmp_path, before + suffix)
+    put(tmp_path, ".gitignore", "*.txt\n")
+    git(tmp_path, "add", "-f", before)
+    intermediate = tmp_path / "intermediate"
+    (tmp_path / before).rename(intermediate)
+    intermediate.rename(tmp_path / after)
+    if not (tmp_path / before).exists():
+        pytest.skip("case-only aliases require a case-insensitive directory")
+    args = ("--format", "json", "--include", "*.txt")
+    assert paths(json.loads(success(tmp_path, *args))) == [after + suffix]
+    excluded = json.loads(success(tmp_path, *args, "--exclude", after))
+    assert paths(excluded) == []
+    examples = {sample["path"] for sample in excluded["excluded_examples"]}
+    assert after + suffix in examples
+    assert all(path.split("/", 1)[0] != before for path in examples)
+
+
+def test_distinct_case_sensitive_names(tmp_path: Path, git) -> None:
+    git(tmp_path, "init", "-q")
+    put(tmp_path, "Private.txt", "tracked")
+    if (tmp_path / "private.txt").exists():
+        pytest.skip("case-distinct files require a case-sensitive directory")
+    git(tmp_path, "add", "Private.txt")
+    put(tmp_path, "private.txt", "untracked")
+    report = json.loads(success(tmp_path, "--format", "json"))
+    assert paths(report) == ["Private.txt", "private.txt"]
+    report = json.loads(success(tmp_path, "--format", "json", "--exclude", "private.txt"))
+    assert paths(report) == ["Private.txt"]
+
+
+def test_case_renamed_gitlink_remains_opaque(tmp_path: Path, git) -> None:
+    git(tmp_path, "init", "-q")
+    put(tmp_path, "Module/private.txt", "submodule content")
+    git(tmp_path, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},Module")
+    intermediate = tmp_path / "intermediate"
+    (tmp_path / "Module").rename(intermediate)
+    intermediate.rename(tmp_path / "module")
+    if not (tmp_path / "Module").exists():
+        pytest.skip("case-only aliases require a case-insensitive directory")
+    report = success(tmp_path, "--format", "json")
+    obj = json.loads(report)
+    assert paths(obj) == []
+    assert obj["excluded_examples"] == [{"path": "module", "reason": "not_regular"}]
+    assert "private.txt" not in report
+
+
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        b"fatal: not a git repository (or any of the parent directories): .git\n",
+        b"fatal: not a git repository (or any parent up to mount point /mnt)\n"
+        b"Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
+    ],
+)
+@pytest.mark.parametrize("marker", [False, True])
+def test_git_discovery_diagnostics(tmp_path: Path, git, monkeypatch, diagnostic, marker) -> None:
+    if marker:
+        put(tmp_path, ".git", "invalid marker")
+
+    def discovery(*args, **kwargs):
+        return subprocess.CompletedProcess([], 128, stdout=b"", stderr=diagnostic)
+
+    monkeypatch.setattr(subprocess, "run", discovery)
+    if marker:
+        with pytest.raises(ScanError, match="Git discovery failed"):
+            git_command(tmp_path)
+    else:
+        assert git_command(tmp_path) is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="real Linux mount-point discovery")
+def test_real_git_mount_boundary(git) -> None:
+    mount = Path("/dev/shm")
+    if not mount.is_mount() or not os.access(mount, os.W_OK):
+        pytest.skip("a writable /dev/shm mount is unavailable")
+    with tempfile.TemporaryDirectory(dir=mount) as directory:
+        root = Path(directory)
+        put(root, "ordinary.txt")
+        result = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=root,
+            capture_output=True,
+            check=False,
+            env={**os.environ, "LC_ALL": "C", "GIT_DISCOVERY_ACROSS_FILESYSTEM": "0"},
+        )
+        assert result.returncode == 128 and b"Stopping at filesystem boundary" in result.stderr
+        assert "ordinary.txt" in success(root)
+
+
+def test_ignored_nested_repository_is_absent(tmp_path: Path, git) -> None:
+    git(tmp_path, "init", "-q")
+    put(tmp_path, ".gitignore", "ignored-*/\n")
+    for name in ("ignored-nested", "visible-nested"):
+        private = put(tmp_path, f"{name}/private.txt", "nested content")
+        git(private.parent, "init", "-q")
+    report = success(tmp_path, "--format", "json")
+    assert "ignored-nested" not in report
+    assert "nested content" not in report
+    assert json.loads(report)["excluded_examples"] == [
+        {"path": "visible-nested", "reason": "not_regular"}
+    ]
+
+
+def test_ignores_stale_temporary_output(tmp_path: Path, git) -> None:
+    git(tmp_path, "init", "-q")
+    stale = put(tmp_path, ".contextpack-stale", "private old report")
+    git(tmp_path, "add", "--", stale.name)
+    put(tmp_path, "ordinary.txt")
+    for args in ((), ("--no-git",)):
+        report = success(tmp_path, "--format", "json", *args)
+        assert paths(json.loads(report)) == ["ordinary.txt"]
+        assert stale.name not in report and "private old report" not in report
+
+
+def test_index_temp_inside_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    put(tmp_path, "ordinary.txt")
+    options = ScanOptions(tmp_path, None, [], [], 65536)
+    candidates = scan(options, no_git=True)
+    try:
+        assert next(candidates).path == "ordinary.txt"
+        assert len(list(tmp_path.glob(".contextpack-*/index.sqlite3"))) == 1
+        assert list(candidates) == []
+    finally:
+        candidates.close()
+    assert [path.name for path in tmp_path.iterdir()] == ["ordinary.txt"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+@pytest.mark.parametrize("existing", [False, True])
+def test_atomic_output_permissions(tmp_path: Path, existing: bool) -> None:
+    put(tmp_path, "ordinary.txt")
+    destination = tmp_path / "report.json"
+    expected = 0o640 if existing else 0o600
+    if existing:
+        put(tmp_path, destination.name, "prior report")
+        destination.chmod(expected)
+    assert success(tmp_path, "--no-git", "--format", "json", "--output", destination.name) == ""
+    assert paths(json.loads(destination.read_bytes())) == ["ordinary.txt"]
+    assert stat.S_IMODE(destination.stat().st_mode) == expected

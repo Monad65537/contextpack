@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile
 
 from . import __version__
 from .report import BudgetError, Report
-from .scanner import ScanError, ScanOptions, checked_root, is_link, scan
+from .scanner import TEMP_PREFIX, ScanError, ScanOptions, checked_root, is_link, scan
 
 
 def positive(value: str) -> int:
@@ -52,17 +52,30 @@ def output_path(path: Path) -> Path:
         info = destination.lstat()
     except FileNotFoundError:
         return destination
-    if is_link(info) or not destination.is_file():
+    if is_link(info) or not stat.S_ISREG(info.st_mode):
         raise OSError(f"output must be a regular file: {destination}")
     return destination.resolve(strict=True)
 
 
 def write_atomic(destination: Path, data: bytes) -> None:
     temporary: Path | None = None
+    mode = None
+    if os.name == "posix":
+        try:
+            info = destination.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if is_link(info) or not stat.S_ISREG(info.st_mode):
+                raise OSError(f"output must be a regular file: {destination}")
+            mode = stat.S_IMODE(info.st_mode)
     try:
-        with NamedTemporaryFile(dir=destination.parent, prefix=".contextpack-", delete=False) as f:
+        with NamedTemporaryFile(dir=destination.parent, prefix=TEMP_PREFIX, delete=False) as f:
             temporary = Path(f.name)
             f.write(data)
+            if mode is not None:
+                f.flush()
+                os.fchmod(f.fileno(), mode)
         temporary.replace(destination)
         temporary = None
     finally:
